@@ -1,0 +1,91 @@
+name: Build Pico XR Gate client
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Android SDK
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ||
+                ! -x "$ANDROID_HOME/build-tools/34.0.0/d8" ]]; then
+            sdkmanager --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;34.0.0'
+          fi
+
+      - name: Build DEX JAR
+        run: bash ./build-pico-live.sh
+
+      - name: Generate rectification maps
+        run: |
+          python -m pip install numpy==2.3.5
+          python make_rectification.py
+
+      - name: Package the runnable release
+        run: |
+          python -m zipfile -c pico-xrgate-live.zip \
+            README.md pico-live.jar rectification.bin \
+            run-pico-live.sh run-pico-live.ps1 stream-on-pico.sh \
+            test_server.py preview.html \
+            pico_tcp_input.yaml pico_tcp_input_kb4.yaml \
+            pico-basalt-calib.json pico-basalt-kb4-left-first-calib.json \
+            pico-camera-factory.json make_rectification.py prepare_pico_calibration.py fit_kb4.py
+
+      - name: Upload release ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: pico-xrgate-live
+          path: pico-xrgate-live.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: pico-release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pico-xrgate-live
+
+      - name: Publish the release ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets,isDraft); then
+            if ! jq -e 'any(.assets[]; .name == "pico-xrgate-live.zip")' <<< "$release" >/dev/null; then
+              gh release upload "$RELEASE_TAG" pico-xrgate-live.zip --repo "$GITHUB_REPOSITORY"
+            fi
+            if jq -e '.isDraft' <<< "$release" >/dev/null; then
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            fi
+          else
+            gh release create "$RELEASE_TAG" pico-xrgate-live.zip --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --generate-notes
+          fi

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PICO 4 Ultra · проверка потока</title>
+<style>
+:root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101318; color: #e7ebf2; }
+main { width: min(96%, 1280px); margin: 24px auto; }
+h1 { font-size: 1.4rem; }
+.stereo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+figure { margin: 0; }
+figcaption { margin-bottom: 6px; color: #afbdd0; }
+canvas { display: block; width: 100%; height: auto; background: black; border-radius: 6px; }
+canvas.rectified { transform: rotate(180deg); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; }
+dt { color: #afbdd0; }
+dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@media (max-width: 520px) { .stereo { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+<h1>PICO 4 Ultra</h1>
+<p id="status" role="status">Ожидаем подключение шлема…</p>
+<div class="stereo">
+  <figure><figcaption>Левая · tag3</figcaption><canvas id="tag3" width="640" height="480"></canvas></figure>
+  <figure><figcaption>Правая · tag2</figcaption><canvas id="tag2" width="640" height="480"></canvas></figure>
+</div>
+<dl>
+  <dt>Стерео</dt><dd id="stereo">—</dd>
+  <dt>IMU</dt><dd id="imu">—</dd>
+  <dt>Гироскоп, рад/с</dt><dd id="gyro">—</dd>
+  <dt>Акселерометр, м/с²</dt><dd id="accel">—</dd>
+  <dt>QTimer кадра, нс</dt><dd id="frame-clock">—</dd>
+  <dt>QTimer IMU, нс</dt><dd id="imu-clock">—</dd>
+  <dt>TCP RTT</dt><dd id="rtt">—</dd>
+</dl>
+</main>
+<script>
+// The rectified TCP stream is tag2, tag3. KB4 sends tag3, tag2.
+const eyes = ["tag2", "tag3"].map(id => {
+  const canvas = document.getElementById(id);
+  return {canvas, ctx: canvas.getContext("2d", {alpha: false}), image: null};
+});
+const put = (id, value) => document.getElementById(id).textContent = value;
+const vector = values => values ? values.map(n => n.toFixed(3)).join(", ") : "—";
+let lastSequence = null;
+let lastSession = null;
+
+async function showFrames() {
+  try {
+    const response = await fetch("/stereo", {cache: "no-store"});
+    const seq = response.headers.get("X-Sequence");
+    const width = Number(response.headers.get("X-Frame-Width"));
+    const height = Number(response.headers.get("X-Frame-Height"));
+    const frameKey = `${width}x${height}:${seq}`;
+    if (response.status === 200 && frameKey !== lastSequence) {
+      const planes = new Uint8Array(await response.arrayBuffer());
+      const pixels = width * height;
+      if (planes.length === 2 * pixels) {
+        const rectified = width > height;
+        const planeOrder = rectified ? eyes : [eyes[1], eyes[0]];
+        planeOrder.forEach((view, eye) => {
+          if (!view.image || view.canvas.width !== width || view.canvas.height !== height) {
+            view.canvas.width = width;
+            view.canvas.height = height;
+            view.canvas.classList.toggle("rectified", rectified);
+            view.image = view.ctx.createImageData(width, height);
+          }
+          const rgba = view.image.data;
+          for (let i = 0, j = 0; i < pixels; ++i, j += 4) {
+            rgba[j] = rgba[j + 1] = rgba[j + 2] = planes[eye * pixels + i];
+            rgba[j + 3] = 255;
+          }
+          view.ctx.putImageData(view.image, 0, 0);
+        });
+        lastSequence = frameKey;
+      }
+    }
+  } catch (error) {
+    put("status", "Связь с тестовым сервером потеряна");
+  } finally {
+    setTimeout(showFrames, 65);
+  }
+}
+
+async function showStats() {
+  try {
+    const response = await fetch("/stats", {cache: "no-store"});
+    const s = await response.json();
+    if (lastSession !== s.session) lastSequence = null;
+    lastSession = s.session;
+    put("status", s.stereo_connected
+      ? (s.imu_connected ? "Стерео и IMU подключены" : "Стерео подключено, ожидаем IMU")
+      : "Ожидаем подключение шлема…");
+    put("stereo", s.frames ? `${s.mode} · ${s.resolution.join("×")} · ${s.stereo_hz ?? "—"} пар/с · ${s.frames} пар · seq ${s.frame_sequence}` : "—");
+    put("imu", s.imu_samples ? `${s.imu_hz ?? "—"} Гц · ${s.imu_samples} отсчётов · макс. пауза ${s.imu_gap_ms} мс` : "—");
+    put("gyro", vector(s.gyro));
+    put("accel", vector(s.accel));
+    put("frame-clock", s.frame_qtimer_ns ?? "—");
+    put("imu-clock", s.imu_qtimer_ns ?? "—");
+    put("rtt", s.rtt_ms === null ? "—" : s.rtt_ms + " мс");
+  } catch (error) {
+    put("status", "Связь с тестовым сервером потеряна");
+  } finally {
+    setTimeout(showStats, 250);
+  }
+}
+showFrames();
+showStats();
+</script>
+</body>
+</html>
